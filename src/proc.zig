@@ -1,5 +1,7 @@
 const std = @import("std");
+const display = @import("proc_display.zig");
 const fs = @import("proc_fs.zig");
+const proc_input = @import("proc_input.zig");
 const matcher = @import("proc_match.zig");
 const tree = @import("proc_tree.zig");
 const types = @import("proc_types.zig");
@@ -10,6 +12,7 @@ const DisplayTarget = types.DisplayTarget;
 
 const max_display_targets = 10;
 const stdin_buffer_len = 1024;
+const escape_byte = 0x1b;
 
 const SignalSummary = struct {
     sent: usize,
@@ -54,8 +57,8 @@ pub fn listProcesses(
     );
     defer visible_targets.deinit(allocator);
 
-    try printTargetList(writer, visible_targets.items);
-    try printSummary(writer, matches.items.len, visible_targets.items.len);
+    try display.printTargetList(writer, visible_targets.items);
+    try display.printSummary(writer, matches.items.len, visible_targets.items.len);
 
     var stdin_reader_buffer: [stdin_buffer_len]u8 = undefined;
     var stdin_file_reader: std.Io.File.Reader = .init(.stdin(), io, &stdin_reader_buffer);
@@ -102,7 +105,7 @@ fn appendProcess(
 
     var status_path_buf: [fs.path_buffer_len]u8 = undefined;
     const status_path = try fs.statusPath(&status_path_buf, pid);
-    const ppid = fs.readParentPid(io, status_path) catch 0;
+    const status = fs.readProcessStatus(io, status_path) catch fs.ProcessStatus{};
 
     const owned_name = try allocator.dupe(u8, name);
     errdefer allocator.free(owned_name);
@@ -116,8 +119,10 @@ fn appendProcess(
 
     try processes.append(allocator, .{
         .pid = pid,
-        .ppid = ppid,
+        .ppid = status.ppid,
         .name = owned_name,
+        .rss_kib = status.rss_kib,
+        .state = status.state,
         .is_helper = matcher.isHelperProcess(name),
         .flatpak_app_id = owned_flatpak_app_id,
     });
@@ -174,57 +179,10 @@ fn freeProcesses(
     processes.deinit(allocator);
 }
 
-fn printTargetList(
-    writer: *std.Io.Writer,
-    visible_targets: []const DisplayTarget,
-) !void {
-    for (visible_targets, 1..) |target, index| {
-        const match = target.match;
-        const process = match.process;
-
-        switch (target.kind) {
-            .flatpak_app => |app_id| {
-                try writer.print(
-                    "{d}. {s}  app={s}  pid={}  sandbox={}  score={}\n",
-                    .{
-                        index,
-                        matcher.flatpakDisplayName(app_id),
-                        app_id,
-                        process.pid,
-                        target.process_count,
-                        match.score,
-                    },
-                );
-            },
-            .process_tree => {
-                try writer.print(
-                    "{d}. {s}  pid={}  tree={}  score={}\n",
-                    .{ index, process.name, process.pid, target.process_count, match.score },
-                );
-            },
-        }
-    }
-}
-
-fn printSummary(
-    writer: *std.Io.Writer,
-    matches: usize,
-    shown: usize,
-) !void {
-    if (matches == 0) {
-        try writer.print("No matches.\n", .{});
-    } else if (shown < matches) {
-        try writer.print(
-            "\nShowing {} of {} matches.\n",
-            .{ shown, matches },
-        );
-    }
-}
-
 fn parseSelection(input: []const u8, target_count: usize) Selection {
     const trimmed = std.mem.trim(u8, input, " \t\r\n");
 
-    if (trimmed.len == 0) {
+    if (trimmed.len == 0 or (trimmed.len == 1 and trimmed[0] == escape_byte)) {
         return .cancelled;
     }
 
@@ -262,12 +220,12 @@ fn promptForSelection(
         return;
     }
 
-    try writer.print("\nSelect target [Enter cancels]: ", .{});
+    try writer.print("\nSelect target: ", .{});
     try writer.flush();
 
     var stdin_buffer: [stdin_buffer_len]u8 = undefined;
 
-    const line = (try readLine(reader, &stdin_buffer)) orelse {
+    const line = (try proc_input.readSelectionInput(reader, writer, &stdin_buffer)) orelse {
         return;
     };
 
@@ -293,13 +251,13 @@ fn promptForSelection(
     var target_pids = try process_tree.collectTreePids(allocator, root_pid);
     defer target_pids.deinit(allocator);
 
-    try renderTargetPreview(
+    try display.renderTargetPreview(
         writer,
         selected_number,
         selected,
         process_tree,
         target_pids.items.len,
-        force,
+        signalName(force),
     );
 
     const confirmation = try promptForConfirmation(reader, writer);
@@ -311,54 +269,13 @@ fn promptForSelection(
     try yeetTarget(io, allocator, writer, selected, target_pids.items, force);
 }
 
-fn renderTargetPreview(
-    writer: *std.Io.Writer,
-    selected_number: usize,
-    selected: DisplayTarget,
-    process_tree: *const tree.ProcessTree,
-    target_count: usize,
-    force: bool,
-) !void {
-    const root_pid = selected.match.process.pid;
-    const process = selected.match.process;
-
-    switch (selected.kind) {
-        .flatpak_app => |app_id| {
-            try writer.print(
-                "\nTarget {d}: {s}  app={s}  pid={}  action=flatpak  sandbox={}\n",
-                .{
-                    selected_number,
-                    matcher.flatpakDisplayName(app_id),
-                    app_id,
-                    root_pid,
-                    target_count,
-                },
-            );
-        },
-        .process_tree => {
-            try writer.print(
-                "\nTarget {d}: {s}  pid={}  signal={s}  processes={}\n",
-                .{
-                    selected_number,
-                    process.name,
-                    root_pid,
-                    signalName(force),
-                    target_count,
-                },
-            );
-        },
-    }
-
-    try process_tree.printProcessTree(writer, root_pid);
-}
-
 fn promptForConfirmation(reader: *std.Io.Reader, writer: *std.Io.Writer) !Confirmation {
     try writer.print("\nYeet tree? [y/N] ", .{});
     try writer.flush();
 
     var confirm_buffer: [stdin_buffer_len]u8 = undefined;
 
-    const confirm_line = (try readLine(reader, &confirm_buffer)) orelse {
+    const confirm_line = (try proc_input.readLine(reader, &confirm_buffer)) orelse {
         return .cancelled;
     };
 
@@ -423,31 +340,6 @@ fn flatpakKill(allocator: std.mem.Allocator, io: std.Io, app_id: []const u8) !bo
     };
 }
 
-fn readLine(reader: *std.Io.Reader, buf: []u8) !?[]const u8 {
-    var len: usize = 0;
-
-    while (len < buf.len) {
-        const byte = reader.takeByte() catch |err| switch (err) {
-            error.EndOfStream => {
-                if (len == 0) return null;
-                break;
-            },
-            else => |e| return e,
-        };
-
-        if (byte == '\n') {
-            break;
-        }
-
-        buf[len] = byte;
-        len += 1;
-    }
-
-    if (len == buf.len) return error.InputTooLong;
-
-    return buf[0..len];
-}
-
 fn yeetPids(writer: *std.Io.Writer, pids: []const u32, force: bool) !SignalSummary {
     var summary: SignalSummary = .{
         .sent = 0,
@@ -484,6 +376,7 @@ test parseSelection {
     try std.testing.expectEqual(2, selected.selected);
 
     try std.testing.expectEqual(.cancelled, std.meta.activeTag(parseSelection("\n", 3)));
+    try std.testing.expectEqual(.cancelled, std.meta.activeTag(parseSelection("\x1b", 3)));
 
     const invalid = parseSelection("abc", 3);
     try std.testing.expectEqual(.invalid, std.meta.activeTag(invalid));
@@ -503,20 +396,4 @@ test parseConfirmation {
     try std.testing.expectEqual(.confirmed, parseConfirmation(" YES \r\n"));
     try std.testing.expectEqual(.cancelled, parseConfirmation(""));
     try std.testing.expectEqual(.cancelled, parseConfirmation("no"));
-}
-
-test readLine {
-    var reader = std.Io.Reader.fixed("one\ntwo");
-    var buf: [8]u8 = undefined;
-
-    try std.testing.expectEqualStrings("one", (try readLine(&reader, &buf)).?);
-    try std.testing.expectEqualStrings("two", (try readLine(&reader, &buf)).?);
-    try std.testing.expect((try readLine(&reader, &buf)) == null);
-}
-
-test "readLine rejects lines that fill the buffer" {
-    var reader = std.Io.Reader.fixed("abcd");
-    var buf: [4]u8 = undefined;
-
-    try std.testing.expectError(error.InputTooLong, readLine(&reader, &buf));
 }

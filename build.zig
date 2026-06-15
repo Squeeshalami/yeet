@@ -26,12 +26,27 @@ pub fn build(b: *std.Build) void {
         run_cmd.addArgs(args);
     }
 
-    const exe_tests = b.addTest(.{
-        .root_module = exe.root_module,
-    });
-
-    const run_exe_tests = b.addRunArtifact(exe_tests);
-
     const test_step = b.step("test", "Run tests");
-    test_step.dependOn(&run_exe_tests.step);
+    const test_sources = [_][]const u8{
+        "src/main.zig",
+        "src/proc.zig",
+        "src/proc_display.zig",
+        "src/proc_fs.zig",
+        "src/proc_input.zig",
+        "src/proc_match.zig",
+        "src/proc_tree.zig",
+        "src/proc_types.zig",
+    };
+
+    for (test_sources) |source| {
+        const module_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(source),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        const run_module_tests = b.addRunArtifact(module_tests);
+        test_step.dependOn(&run_module_tests.step);
+    }
 }

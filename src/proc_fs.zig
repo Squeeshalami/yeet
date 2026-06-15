@@ -1,9 +1,16 @@
 const std = @import("std");
+const types = @import("proc_types.zig");
 
 pub const path_buffer_len = 256;
 pub const name_buffer_len = 256;
 const status_buffer_len = 4096;
 const flatpak_info_buffer_len = 8192;
+
+pub const ProcessStatus = struct {
+    ppid: u32 = 0,
+    rss_kib: u64 = 0,
+    state: ?types.ProcessState = null,
+};
 
 pub fn commPath(buf: []u8, pid: u32) ![]const u8 {
     return try std.fmt.bufPrint(buf, "/proc/{}/comm", .{pid});
@@ -38,7 +45,7 @@ pub fn readProcessName(io: std.Io, path: []const u8, buf: []u8) ![]const u8 {
     return buf[0..raw_name.len];
 }
 
-pub fn readParentPid(io: std.Io, path: []const u8) !u32 {
+pub fn readProcessStatus(io: std.Io, path: []const u8) !ProcessStatus {
     var buf: [status_buffer_len]u8 = undefined;
 
     const contents = try std.Io.Dir.readFile(
@@ -48,7 +55,7 @@ pub fn readParentPid(io: std.Io, path: []const u8) !u32 {
         &buf,
     );
 
-    return try parseParentPid(contents);
+    return try parseProcessStatus(contents);
 }
 
 pub fn readFlatpakAppId(io: std.Io, path: []const u8, buf: []u8) !?[]const u8 {
@@ -69,17 +76,44 @@ pub fn readFlatpakAppId(io: std.Io, path: []const u8, buf: []u8) !?[]const u8 {
     return buf[0..app_id.len];
 }
 
-fn parseParentPid(contents: []const u8) !u32 {
+fn parseProcessStatus(contents: []const u8) !ProcessStatus {
+    var status: ProcessStatus = .{};
     var lines = std.mem.tokenizeScalar(u8, contents, '\n');
 
     while (lines.next()) |line| {
         if (std.mem.startsWith(u8, line, "PPid:")) {
             const raw_value = std.mem.trim(u8, line["PPid:".len..], " \t");
-            return try std.fmt.parseInt(u32, raw_value, 10);
+            status.ppid = try std.fmt.parseInt(u32, raw_value, 10);
+            continue;
+        }
+
+        if (std.mem.startsWith(u8, line, "VmRSS:")) {
+            status.rss_kib = try parseStatusMemoryKib(line["VmRSS:".len..]);
+            continue;
+        }
+
+        if (std.mem.startsWith(u8, line, "State:")) {
+            status.state = parseProcessState(line["State:".len..]);
         }
     }
 
-    return 0;
+    return status;
+}
+
+fn parseProcessState(raw_value: []const u8) types.ProcessState {
+    const trimmed = std.mem.trim(u8, raw_value, " \t");
+    if (trimmed.len == 0) return .unknown;
+
+    return types.ProcessState.fromStatusCode(trimmed[0]);
+}
+
+fn parseStatusMemoryKib(raw_value: []const u8) !u64 {
+    const trimmed = std.mem.trim(u8, raw_value, " \t");
+    const value_end = std.mem.indexOfAny(u8, trimmed, " \t") orelse trimmed.len;
+
+    if (value_end == 0) return error.InvalidCharacter;
+
+    return try std.fmt.parseInt(u64, trimmed[0..value_end], 10);
 }
 
 fn parseFlatpakAppId(contents: []const u8) ?[]const u8 {
@@ -111,16 +145,26 @@ fn parseFlatpakAppId(contents: []const u8) ?[]const u8 {
     return null;
 }
 
-test parseParentPid {
+test parseProcessStatus {
     const status =
         \\Name:   bash
         \\State:  S (sleeping)
         \\PPid:   1234
+        \\VmRSS:     2048 kB
         \\Uid:    1000
     ;
 
-    try std.testing.expectEqual(1234, try parseParentPid(status));
-    try std.testing.expectEqual(0, try parseParentPid("Name:\tbash\n"));
+    const parsed = try parseProcessStatus(status);
+    try std.testing.expectEqual(1234, parsed.ppid);
+    try std.testing.expectEqual(2048, parsed.rss_kib);
+    try std.testing.expectEqual(.sleeping, parsed.state.?);
+
+    const minimal = try parseProcessStatus("Name:\tbash\n");
+    try std.testing.expectEqual(0, minimal.ppid);
+    try std.testing.expectEqual(0, minimal.rss_kib);
+    try std.testing.expect(minimal.state == null);
+    try std.testing.expectEqual(.blocked, (try parseProcessStatus("State:\tD (disk sleep)\n")).state.?);
+    try std.testing.expectEqual(.unknown, (try parseProcessStatus("State:\tX (new state)\n")).state.?);
 }
 
 test parseFlatpakAppId {
